@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import time as _time
 import uuid
+from pathlib import Path
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,12 @@ from .captions import (
 # Mix levels: VO dominant, music as quiet bed underneath.
 _MUSIC_VOLUME = 0.18
 _VO_VOLUME = 1.0
+
+
+def _filter_path(path: str) -> str:
+    # FFmpeg parses these paths first as filtergraph tokens, then as filter options.
+    escaped = Path(path).as_posix().replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+    return "'" + escaped.replace("'", "'\\''") + "'"
 
 
 def fit_and_mux_audio(
@@ -97,9 +104,9 @@ def fit_and_mux_audio(
     )
 
     if has_captions:
-        ass_esc = ass_path.replace("\\", "/")
-        fontsdir = get_fontsdir().replace("\\", "/")
-        filter_complex = f"[0:v]ass='{ass_esc}':fontsdir='{fontsdir}'[v];{audio_filter}"
+        caption_file = _filter_path(ass_path)
+        fonts_dir = _filter_path(get_fontsdir())
+        filter_complex = f"[0:v]ass=filename={caption_file}:fontsdir={fonts_dir}[v];{audio_filter}"
         video_args = ["-map", "[v]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
     else:
         filter_complex = audio_filter

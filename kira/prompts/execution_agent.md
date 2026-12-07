@@ -85,8 +85,8 @@ Call publish_video() with:
 - title: from the script (must include #Shorts)
 - description: from the script (include source citation and hashtags)
 
-It returns a dict with gcs_url (public shareable link) and optionally
-youtube_url / video_id if YouTube is configured.
+It returns local_url for a local demo, or gcs_url and/or youtube_url with
+video_id when cloud publishing is configured.
 
 ## PHASE 7 — MEMORY
 
@@ -99,7 +99,7 @@ Call write_memory() with:
 
 Tell the user:
 - Topic and why it was chosen
-- The video link: use youtube_url if available, otherwise use gcs_url
+- The video link: use local_url if available, then youtube_url, then gcs_url
 - Number of shots and total duration
 - One-line description of the video
 

@@ -14,6 +14,7 @@ import re
 import time
 import traceback
 from contextlib import asynccontextmanager
+from uuid import UUID
 from xml.sax.saxutils import escape as xml_escape
 from dotenv import load_dotenv
 
@@ -30,16 +31,18 @@ if os.path.exists(_env_path):
     load_dotenv(_env_path)
     logging.info(f"Loaded .env from {_env_path}")
 
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Response
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+from .tools import youtube as youtube_mod
 
 # ── Twilio outbound client (optional — sandbox or production) ────
 _twilio_client = None
 _twilio_from = os.environ.get("TWILIO_WHATSAPP_NUMBER", "")
 _twilio_sid = os.environ.get("TWILIO_ACCOUNT_SID", "")
 _twilio_token = os.environ.get("TWILIO_AUTH_TOKEN", "")
-if _twilio_sid and _twilio_token and _twilio_from:
+if not youtube_mod.local_demo_enabled() and _twilio_sid and _twilio_token and _twilio_from:
     try:
         from twilio.rest import Client as TwilioClient
         _twilio_client = TwilioClient(_twilio_sid, _twilio_token)
@@ -61,11 +64,12 @@ def _push_whatsapp(to: str, text: str):
     text = _format_for_whatsapp(text)
     chunks = [text[i:i+1600] for i in range(0, len(text), 1600)]
 
-    # Always queue for the simulator so the chat UI can pick it up
-    _wa_sim_queues.setdefault(to, []).extend(chunks)
+    if to == _WA_SIM_NUMBER:
+        _wa_sim_queues.setdefault(to, []).extend(chunks)
+        return
 
     if not _twilio_client:
-        logging.warning("[WHATSAPP] No Twilio client — message queued for simulator only")
+        logging.warning("[WHATSAPP] No Twilio client for outbound message")
         return
     logger.info("[WHATSAPP] Pushing %d chunk(s) to %s | total_len=%d", len(chunks), to, len(text))
     for i, chunk in enumerate(chunks):
@@ -88,8 +92,6 @@ from . import db
 from .events import event_bus, ProductionEvent
 from .tools.memory import read_memory, save_memory, write_memory
 from .tools import memory as memory_mod
-from .tools import youtube as youtube_mod
-
 logger = logging.getLogger(__name__)
 
 # ── Summarization client for WhatsApp responses ──────────────────
@@ -258,6 +260,18 @@ _TOOL_TO_PHASE = {
     "write_memory": "memory",
 }
 _PRODUCTION_TOOLS = set(_TOOL_TO_PHASE) - {"write_memory"}
+
+
+def _production_video_url(result: dict | None) -> str:
+    if not result:
+        return ""
+    return result.get("local_url") or result.get("youtube_url") or result.get("gcs_url") or ""
+
+
+def _published_video_result(response: object) -> dict | None:
+    if isinstance(response, dict) and _production_video_url(response):
+        return {key: response[key] for key in ("local_url", "youtube_url", "gcs_url", "video_id") if key in response}
+    return None
 
 
 def _effective_tool_name(part) -> str:
@@ -682,20 +696,29 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    with open(os.path.join(STATIC_DIR, "chat.html")) as f:
+    with open(os.path.join(STATIC_DIR, "chat.html"), encoding="utf-8") as f:
         return HTMLResponse(f.read())
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
 async def dashboard():
-    with open(os.path.join(STATIC_DIR, "index.html")) as f:
+    with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
         return HTMLResponse(f.read())
 
 
 @app.get("/chat", response_class=HTMLResponse)
 async def chat_ui():
-    with open(os.path.join(STATIC_DIR, "chat.html")) as f:
+    with open(os.path.join(STATIC_DIR, "chat.html"), encoding="utf-8") as f:
         return HTMLResponse(f.read())
+
+
+@app.get(f"{youtube_mod.LOCAL_VIDEO_ROUTE}/{{video_id:uuid}}.mp4")
+async def local_video(video_id: UUID):
+    if youtube_mod.local_demo_enabled():
+        path = youtube_mod.LOCAL_VIDEO_DIR / f"{video_id.hex}.mp4"
+        if path.is_file() and not path.is_symlink():
+            return FileResponse(path, media_type="video/mp4")
+    raise HTTPException(status_code=404, detail="Video not found")
 
 
 @app.get("/api/status")
@@ -889,6 +912,7 @@ async def chat(request: Request):
         phase_order = [p[0] for p in phases]
         phase_labels = {p[0]: p[1] for p in phases}
         current_phase_idx = 0
+        published_video = None
         t0 = time.time()
 
         try:
@@ -950,6 +974,8 @@ async def chat(request: Request):
                         and part.function_response
                     ):
                         resp_name = part.function_response.name
+                        if resp_name == "publish_video":
+                            published_video = _published_video_result(part.function_response.response) or published_video
                         if resp_name in _TOOL_TO_PHASE:
                             phase = _TOOL_TO_PHASE[resp_name]
                             if phase in phase_order:
@@ -1001,15 +1027,14 @@ async def chat(request: Request):
                 if gcs_match:
                     gcs_url = gcs_match.group(1)
 
-                preview = (f"https://youtube.com/shorts/{video_id}" if video_id
-                           else gcs_url)
-
                 _state["production_result"] = {
                     "response": full_response,
                     "video_id": video_id,
                     "youtube_url": f"https://youtube.com/shorts/{video_id}" if video_id else None,
                     "gcs_url": gcs_url,
+                    **(published_video or {}),
                 }
+                preview = _production_video_url(_state["production_result"])
                 _state["status"] = "done"
                 await event_bus.emit(ProductionEvent(
                     phase="done",
@@ -1138,7 +1163,7 @@ async def _wa_background_send(entry: dict, session, text: str, from_number: str 
                     if production_launched and effective_name in _BG_PROGRESS_MESSAGES:
                         if effective_name not in progress_sent:
                             progress_sent.add(effective_name)
-                            if from_number and _twilio_client:
+                            if from_number == _WA_SIM_NUMBER or (from_number and _twilio_client):
                                 _push_whatsapp(from_number, _BG_PROGRESS_MESSAGES[effective_name])
 
                 if hasattr(part, "function_response") and part.function_response:
@@ -1147,13 +1172,9 @@ async def _wa_background_send(entry: dict, session, text: str, from_number: str 
                                resp_name,
                                str(part.function_response.response)[:150])
                     if production_launched and resp_name == "publish_video":
-                        resp = part.function_response.response
-                        if isinstance(resp, dict):
-                            entry["production_result"] = {
-                                "youtube_url": resp.get("youtube_url", ""),
-                                "gcs_url": resp.get("gcs_url", ""),
-                                "video_id": resp.get("video_id", ""),
-                            }
+                        result = _published_video_result(part.function_response.response)
+                        if result:
+                            entry["production_result"] = result
 
         if production_launched:
             entry["status"] = "done"
@@ -1161,7 +1182,7 @@ async def _wa_background_send(entry: dict, session, text: str, from_number: str 
                        time.time() - t0, entry.get("production_result"))
             if entry.get("production_result") and from_number:
                 result = entry["production_result"]
-                url = result.get("youtube_url") or result.get("gcs_url", "")
+                url = _production_video_url(result)
                 msg = f"Your video is ready!\n{url}" if url else "Video production is complete!"
                 _push_whatsapp(from_number, msg)
                 await db.save_message(entry["session_id"], "assistant", msg)
@@ -1285,7 +1306,7 @@ async def whatsapp_webhook(request: Request):
         result = entry["production_result"]
         entry["status"] = "idle"
         entry["production_result"] = None
-        url = result.get("youtube_url") or result.get("gcs_url", "")
+        url = _production_video_url(result)
         reply = f"Your video is ready!\n{url}" if url else "Video production is complete!"
         return _twiml(reply)
 
@@ -1404,7 +1425,7 @@ async def whatsapp_webhook(request: Request):
                                 progress_msg = _WA_PROGRESS_MESSAGES[effective_name]
                                 logger.info("[WA] Sending progress | phase=%s | msg=%s",
                                            effective_name, progress_msg)
-                                if from_number and _twilio_client:
+                                if from_number == _WA_SIM_NUMBER or (from_number and _twilio_client):
                                     _push_whatsapp(from_number, progress_msg)
 
                     if hasattr(part, "function_response") and part.function_response:
@@ -1417,13 +1438,9 @@ async def whatsapp_webhook(request: Request):
                             production_launched
                             and resp_name == "publish_video"
                         ):
-                            resp = part.function_response.response
-                            if isinstance(resp, dict):
-                                entry["production_result"] = {
-                                    "youtube_url": resp.get("youtube_url", ""),
-                                    "gcs_url": resp.get("gcs_url", ""),
-                                    "video_id": resp.get("video_id", ""),
-                                }
+                            result = _published_video_result(part.function_response.response)
+                            if result:
+                                entry["production_result"] = result
 
             if production_launched:
                 if not entry.get("production_result"):
@@ -1440,7 +1457,7 @@ async def whatsapp_webhook(request: Request):
                            time.time() - t0, entry.get("production_result"))
                 if entry.get("production_result") and from_number:
                     result = entry["production_result"]
-                    url = result.get("youtube_url") or result.get("gcs_url", "")
+                    url = _production_video_url(result)
                     msg = f"Your video is ready!\n{url}" if url else "Video production is complete!"
                     _push_whatsapp(from_number, msg)
                     await db.save_message(entry["session_id"], "assistant", msg)
@@ -1577,6 +1594,7 @@ async def _run_production():
         current_phase_idx = 0
 
         response_parts = []
+        published_video = None
         async for event in runner.run_async(
             user_id=_state["user_id"],
             session_id=session.id,
@@ -1617,6 +1635,8 @@ async def _run_production():
                         logger.info("[PRODUCTION] Tool result | tool=%s | result=%s",
                                    resp_name,
                                    str(part.function_response.response)[:200])
+                        if resp_name == "publish_video":
+                            published_video = _published_video_result(part.function_response.response) or published_video
                         if resp_name in _TOOL_TO_PHASE:
                             phase = _TOOL_TO_PHASE[resp_name]
                             if phase in phase_order:
@@ -1662,15 +1682,14 @@ async def _run_production():
         if gcs_match:
             gcs_url = gcs_match.group(1)
 
-        preview = (f"https://youtube.com/shorts/{video_id}" if video_id
-                   else gcs_url)
-
         _state["production_result"] = {
             "response": full_response,
             "video_id": video_id,
             "youtube_url": f"https://youtube.com/shorts/{video_id}" if video_id else None,
             "gcs_url": gcs_url,
+            **(published_video or {}),
         }
+        preview = _production_video_url(_state["production_result"])
         _state["status"] = "done"
         logger.info("[PRODUCTION] Complete | video_id=%s | gcs_url=%s | elapsed=%.1fs",
                    video_id, gcs_url, time.time() - t0)
@@ -1934,7 +1953,12 @@ async def wa_sim_poll():
     """Poll for proactive push messages queued for the simulator number.
     Returns and drains the queue."""
     msgs = _wa_sim_queues.pop(_WA_SIM_NUMBER, [])
-    return {"messages": msgs}
+    entry = _wa_sessions.get(_WA_SIM_NUMBER, {})
+    return {
+        "messages": msgs,
+        "processing": bool(entry.get("processing")),
+        "producing": entry.get("status") == "producing",
+    }
 
 
 @app.post("/api/wa-sim/reset")

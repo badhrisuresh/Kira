@@ -3,9 +3,13 @@ import json
 import logging
 import os
 import pickle
+import re
+import shutil
 import tempfile
 import time as _time
 import urllib.request
+from pathlib import Path
+from uuid import uuid4
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -17,6 +21,8 @@ from .. import media as media_mod
 log = logging.getLogger(__name__)
 
 TOKEN_FILE = os.path.join(os.path.dirname(__file__), "..", "..", "token.pickle")
+LOCAL_VIDEO_DIR = Path(tempfile.gettempdir()) / "kira-demo-videos"
+LOCAL_VIDEO_ROUTE = "/api/local-videos"
 
 _current_user_phone: str = ""
 _OWNER_NUMBERS: set[str] = {
@@ -32,6 +38,26 @@ def configure(phone: str) -> None:
 
 def _is_owner() -> bool:
     return not _current_user_phone or _current_user_phone in _OWNER_NUMBERS
+
+
+def local_demo_enabled() -> bool:
+    return os.environ.get("KIRA_LOCAL_DEMO") == "1" and not os.environ.get("K_SERVICE")
+
+
+def _save_local_video(source: str) -> str:
+    path = Path(source).resolve()
+    if (
+        path.parent != LOCAL_VIDEO_DIR.parent.resolve()
+        or not re.fullmatch(r"kira_final_mux_[0-9a-f]{6}\.mp4", path.name)
+        or not path.is_file()
+        or path.stat().st_size == 0
+    ):
+        raise ValueError("Use the finished MP4 path returned by the audio mux tool")
+
+    LOCAL_VIDEO_DIR.mkdir(exist_ok=True)
+    filename = f"{uuid4().hex}.mp4"
+    shutil.copyfile(path, LOCAL_VIDEO_DIR / filename)
+    return f"{LOCAL_VIDEO_ROUTE}/{filename}"
 
 
 def _has_youtube_creds() -> bool:
@@ -87,11 +113,11 @@ def _upload_to_youtube_inner(local_path: str, title: str, description: str) -> s
 
 
 def publish_video(video_url: str, title: str, description: str) -> dict:
-    """Upload the final video to cloud storage and optionally to YouTube.
+    """Make the final video available locally or publish it to cloud storage.
 
-    The video is always uploaded to Google Cloud Storage for a shareable
-    public link. If YouTube credentials are configured, it is also
-    uploaded to YouTube as a private Short.
+    Local demo mode saves the finished MP4 for playback from the local server.
+    Otherwise, Google Cloud Storage and private YouTube uploads are available
+    when configured.
 
     Args:
         video_url: URL or local path of the final video (from mux step).
@@ -99,12 +125,18 @@ def publish_video(video_url: str, title: str, description: str) -> dict:
         description: Video description with source citation.
 
     Returns: dict with keys:
+        - local_url: Server-relative MP4 link in local demo mode.
         - gcs_url: Public GCS link (always present when GCS configured)
         - youtube_url: YouTube Shorts link (present when YT configured)
         - video_id: YouTube video ID (present when YT configured)
     """
     log.info("[PUBLISH] Starting | title=%s | source=%s", title, video_url[:80])
     t0 = _time.time()
+
+    if local_demo_enabled():
+        local_url = _save_local_video(video_url)
+        log.info("[PUBLISH] Local video ready | url=%s", local_url)
+        return {"local_url": local_url}
 
     if os.path.isfile(video_url):
         local_path = video_url

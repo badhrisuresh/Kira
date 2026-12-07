@@ -192,6 +192,16 @@ uvicorn kira.server:app --reload --port 8080
 
 Open `http://localhost:8080` for the web simulator.
 
+For a local demo in PowerShell, set `KIRA_LOCAL_DEMO=1` before starting the server.
+The simulator shows production progress and plays the finished MP4 in the chat.
+This mode disables Twilio and saves the final video in the system temp directory
+without publishing it to Google Cloud Storage or YouTube.
+
+```powershell
+$env:KIRA_LOCAL_DEMO = '1'
+.\venv\Scripts\python.exe -m uvicorn kira.server:app --host 127.0.0.1 --port 8080
+```
+
 ### WhatsApp Integration (optional)
 
 1. Set up a [Twilio WhatsApp sandbox](https://console.twilio.com/us1/develop/sms/try-it-out/whatsapp-learn)

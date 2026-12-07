@@ -115,6 +115,19 @@ header .actions button:hover {
   border-left: 3px solid #00a884;
 }
 
+.msg video {
+  display: block;
+  width: min(260px, 60vw);
+  max-height: 55dvh;
+  margin: 8px 0;
+  border-radius: 6px;
+  background: #0b141a;
+}
+
+.msg a {
+  color: #62dec2;
+}
+
 .msg.system {
   align-self: center;
   background: #182229;
@@ -234,20 +247,32 @@ function timeStr() {
 function addMsg(text, role, extra) {
   const div = document.createElement('div');
   div.className = `msg ${role}` + (extra ? ` ${extra}` : '');
-  if (role === 'system') {
-    div.textContent = text;
-  } else {
-    div.innerHTML = escapeHtml(text) + `<span class="time">${timeStr()}</span>`;
+  const localVideo = role === 'kira' && text.match(/^(Your video (?:is ready!|was already sent! Here it is again:))\n(\/api\/local-videos\/[a-f0-9]{32}\.mp4)$/);
+  div.textContent = localVideo ? localVideo[1] : text;
+  if (role !== 'system') {
+    const time = document.createElement('span');
+    time.className = 'time';
+    time.textContent = timeStr();
+    div.appendChild(time);
+  }
+  if (localVideo) {
+    const url = localVideo[2];
+    const player = document.createElement('video');
+    player.src = url;
+    player.controls = true;
+    player.playsInline = true;
+    player.preload = 'metadata';
+    div.appendChild(player);
+
+    const download = document.createElement('a');
+    download.href = url;
+    download.download = 'kira-video.mp4';
+    download.textContent = 'Download MP4';
+    div.appendChild(download);
   }
   messagesEl.appendChild(div);
   messagesEl.scrollTop = messagesEl.scrollHeight;
   return div;
-}
-
-function escapeHtml(t) {
-  const d = document.createElement('div');
-  d.textContent = t;
-  return d.innerHTML;
 }
 
 function showTyping() {
@@ -316,11 +341,14 @@ async function pollPush() {
   try {
     const res = await fetch('/api/wa-sim/push');
     const data = await res.json();
+    statusEl.textContent = data.producing ? 'Producing your video…' : 'WhatsApp Simulator — listening for push messages...';
     if (data.messages && data.messages.length > 0) {
       idleCount = 0;
       for (const msg of data.messages) {
         addMsg(msg, 'kira', 'push');
       }
+    } else if (data.processing || data.producing) {
+      idleCount = 0;
     } else {
       idleCount++;
       if (idleCount > 150) {
@@ -341,7 +369,7 @@ async function resetSession() {
   idleCount = 0;
 }
 
-addMsg('WhatsApp simulator ready. Messages go through the same Twilio/WhatsApp code path — you will see the exact same experience as a WhatsApp user, including summarization, progress updates, and push messages.', 'system');
+addMsg('WhatsApp simulator ready. Send a message to plan a video and follow its production here.', 'system');
 </script>
 
 </body>
